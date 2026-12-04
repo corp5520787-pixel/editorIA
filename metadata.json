@@ -1,0 +1,6 @@
+{
+  "name": "ANDRES AI EDITOR",
+  "description": "Aplicación web full-stack de edición automática de video con IA: eliminación de silencios, zooms, títulos, subtítulos sincronizados, B-roll y exportación real en MP4.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
