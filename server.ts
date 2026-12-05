@@ -19,8 +19,11 @@ async function startServer(): Promise<void> {
   // Mount API routes
   app.use('/api', apiRouter);
 
-  // Recover any interrupted jobs from previous runs & start async worker loop
-  recoverInterruptedJobs();
+  // Recover only expired/stale jobs; preserve queued jobs and active renders in other worker processes
+  const recovery = recoverInterruptedJobs();
+  console.log(
+    `[ANDRES AI EDITOR] Cola: pendientes=${recovery.preservedQueued} activosOtrosProcesos=${recovery.preservedRunningActiveLease} reencolados=${recovery.requeuedExpired} fallidosExpirados=${recovery.failedExpired}`
+  );
   const caps = detectSystemCapabilities(true);
   console.log(
     `[ANDRES AI EDITOR] FFmpeg=${caps.ffmpegAvailable} ffprobe=${caps.ffprobeAvailable} Gemini=${caps.geminiConfigured ? caps.geminiModel : 'NO_KEY'} Pexels=${caps.pexelsConfigured}`

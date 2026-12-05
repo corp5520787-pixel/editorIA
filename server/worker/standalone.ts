@@ -13,5 +13,8 @@ if (!caps.ffmpegAvailable || !caps.ffprobeAvailable) {
   process.exit(1);
 }
 
-recoverInterruptedJobs();
+const recovery = recoverInterruptedJobs();
+console.log(
+  `[ANDRES AI WORKER] Cola: pendientes=${recovery.preservedQueued} activosOtrosProcesos=${recovery.preservedRunningActiveLease} reencolados=${recovery.requeuedExpired} fallidosExpirados=${recovery.failedExpired}`
+);
 startJobWorkerLoop();

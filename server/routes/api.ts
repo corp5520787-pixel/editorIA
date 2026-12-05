@@ -5,10 +5,12 @@ import express, { type Request, type Response } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
 import {
+  clearSessionCookie,
   createSignedMediaToken,
   hashPassword,
   requireAuth,
   resolveUserForMediaRequest,
+  setSessionCookie,
   signAuthToken,
   verifyPassword,
   type AuthenticatedRequest,
@@ -40,13 +42,18 @@ import {
   AiAnalysisConfigSchema,
   createDefaultSettings,
   createEmptyPlan,
+  type AiAnalysisConfig,
   type BrollAsset,
   type ClipRecord,
   type ContentType,
   type EditPlan,
   type EditSettings,
   type ExportRecord,
+  type JobPhase,
+  type JobStatus,
+  type JobType,
   type ProjectDetailResponse,
+  type ProjectListItem,
   type ProjectPreset,
   type ProjectRecord,
   type UsageSummary,
@@ -286,6 +293,7 @@ apiRouter.post('/auth/register', (req: Request, res: Response) => {
   );
 
   const token = signAuthToken(user);
+  setSessionCookie(req, res, token);
   res.status(201).json({ user, token });
 });
 
@@ -309,7 +317,13 @@ apiRouter.post('/auth/login', (req: Request, res: Response) => {
 
   const user = { id: row.id, email: row.email, name: row.name, createdAt: row.created_at };
   const token = signAuthToken(user);
+  setSessionCookie(req, res, token);
   res.json({ user, token });
+});
+
+apiRouter.post('/auth/logout', (req: Request, res: Response) => {
+  clearSessionCookie(req, res);
+  res.json({ ok: true });
 });
 
 apiRouter.get('/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -329,9 +343,27 @@ apiRouter.post('/media/sign', requireAuth, (req: AuthenticatedRequest, res: Resp
 
 // ---------- Projects ----------
 
+function resolveDefaultAiConfig(): AiAnalysisConfig {
+  const caps = detectSystemCapabilities();
+  const preferredOrder: Array<'deepseek' | 'openai' | 'anthropic' | 'gemini'> = [
+    'deepseek',
+    'openai',
+    'anthropic',
+    'gemini',
+  ];
+  for (const pid of preferredOrder) {
+    const found = caps.aiProviders.find((p) => p.id === pid && p.configured);
+    if (found) {
+      return { provider: found.id, model: found.defaultModel };
+    }
+  }
+  return { provider: 'deepseek', model: AI_PROVIDER_CATALOG.deepseek.defaultModel };
+}
+
 const CreateProjectSchema = z.object({
   name: z.string().trim().min(1, 'El nombre del proyecto es obligatorio.').max(100),
-  preset: z.enum(['tutorial_educativo', 'youtube_dinamico', 'reel_vertical']).default('tutorial_educativo'),
+  preset: z.enum(['tutorial_educativo', 'youtube_dinamico', 'reel_vertical']).default('reel_vertical'),
+  aiAnalysis: AiAnalysisConfigSchema.optional(),
 });
 
 apiRouter.get('/projects', requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -343,10 +375,79 @@ apiRouter.get('/projects', requireAuth, (req: AuthenticatedRequest, res: Respons
     )
     .all(req.user!.id) as Record<string, unknown>[];
 
-  const projects = rows.map((r) => ({
-    ...mapProjectRow(r),
-    clipCount: Number(r.clip_count || 0),
-  }));
+  const projects: ProjectListItem[] = rows.map((r) => {
+    const mapped = mapProjectRow(r);
+    const clipRows = db
+      .prepare('SELECT metadata_json FROM clips WHERE project_id = ? AND user_id = ?')
+      .all(mapped.id, req.user!.id) as Array<{ metadata_json: string }>;
+    const totalDurationSec = clipRows.reduce((acc, cr) => {
+      try {
+        const meta = JSON.parse(cr.metadata_json) as { duration?: number };
+        return acc + Number(meta.duration || 0);
+      } catch {
+        return acc;
+      }
+    }, 0);
+
+    const jobRow = db
+      .prepare(
+        `SELECT id, type, status, phase, progress, error, updated_at
+         FROM jobs WHERE project_id = ? AND user_id = ?
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(mapped.id, req.user!.id) as Record<string, unknown> | undefined;
+
+    const exportRow = db
+      .prepare(
+        `SELECT id, created_at, verification_json
+         FROM exports WHERE project_id = ? AND user_id = ? AND kind = 'export'
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(mapped.id, req.user!.id) as
+      | { id: string; created_at: string; verification_json: string }
+      | undefined;
+
+    let latestExport: ProjectListItem['latestExport'] = null;
+    if (exportRow) {
+      try {
+        const ver = JSON.parse(exportRow.verification_json) as {
+          actualDurationSec?: number;
+          width?: number;
+          height?: number;
+          sizeBytes?: number;
+        };
+        latestExport = {
+          id: exportRow.id,
+          createdAt: exportRow.created_at,
+          actualDurationSec: Number(ver.actualDurationSec || 0),
+          width: Number(ver.width || 0),
+          height: Number(ver.height || 0),
+          sizeBytes: Number(ver.sizeBytes || 0),
+        };
+      } catch {
+        latestExport = null;
+      }
+    }
+
+    return {
+      ...mapped,
+      clipCount: Number(r.clip_count || 0),
+      totalDurationSec: Math.round(totalDurationSec * 100) / 100,
+      latestJob: jobRow
+        ? {
+            id: String(jobRow.id),
+            type: jobRow.type as JobType,
+            status: jobRow.status as JobStatus,
+            phase: jobRow.phase as JobPhase,
+            progress: typeof jobRow.progress === 'number' ? jobRow.progress : null,
+            error: jobRow.error ? String(jobRow.error) : null,
+            updatedAt: String(jobRow.updated_at),
+          }
+        : null,
+      latestExport,
+    };
+  });
+
   res.json({ projects });
 });
 
@@ -359,7 +460,12 @@ apiRouter.post('/projects', requireAuth, (req: AuthenticatedRequest, res: Respon
 
   const now = new Date().toISOString();
   const id = `prj_${crypto.randomUUID().slice(0, 12)}`;
-  const settings = createDefaultSettings(parsed.data.preset as ProjectPreset);
+  const defaults = createDefaultSettings(parsed.data.preset as ProjectPreset);
+  const settings: EditSettings = {
+    ...defaults,
+    aspectFormat: 'original',
+    aiAnalysis: parsed.data.aiAnalysis || resolveDefaultAiConfig(),
+  };
   const plan = createEmptyPlan();
 
   db.prepare(
@@ -792,6 +898,77 @@ apiRouter.post('/projects/:id/analyze', requireAuth, (req: AuthenticatedRequest,
     type: 'transcribe_and_plan',
     idempotencyKey: `analyze:${projectId}:${selectedAi.provider}:${selectedAi.model}`,
   });
+  res.status(202).json({ job, deduplicated });
+});
+
+apiRouter.post('/projects/:id/auto-edit', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const projectId = String(req.params.id);
+  const detail = buildProjectDetail(projectId, req.user!.id);
+  if (!detail) {
+    res.status(404).json({ error: 'Proyecto no encontrado.' });
+    return;
+  }
+  if (detail.clips.length === 0) {
+    res.status(400).json({ error: 'Sube al menos un video antes de iniciar la edición automática.' });
+    return;
+  }
+
+  const caps = detectSystemCapabilities();
+  if (!caps.ffmpegAvailable || !caps.ffprobeAvailable) {
+    res.status(503).json({
+      error: 'FFmpeg o ffprobe no están disponibles en el servidor para procesar y exportar el video.',
+    });
+    return;
+  }
+
+  let selectedAi = detail.project.settings.aiAnalysis;
+  if (req.body && (req.body.provider || req.body.model)) {
+    const parsedAi = AiAnalysisConfigSchema.safeParse({
+      provider: req.body.provider || selectedAi.provider,
+      model: req.body.model || selectedAi.model,
+    });
+    if (!parsedAi.success) {
+      res.status(400).json({
+        error: parsedAi.error.issues[0]?.message || 'Proveedor o modelo de IA no válido.',
+      });
+      return;
+    }
+    selectedAi = parsedAi.data;
+    const nextSettings: EditSettings = {
+      ...detail.project.settings,
+      aiAnalysis: selectedAi,
+    };
+    db.prepare('UPDATE projects SET settings_json = ?, updated_at = ? WHERE id = ? AND user_id = ?').run(
+      JSON.stringify(nextSettings),
+      new Date().toISOString(),
+      projectId,
+      req.user!.id
+    );
+  }
+
+  const providerCap = caps.aiProviders.find((p) => p.id === selectedAi.provider);
+  const providerMeta = AI_PROVIDER_CATALOG[selectedAi.provider];
+  if (!providerCap?.configured) {
+    res.status(503).json({
+      error: `Falta configurar ${providerMeta.envVarName} en el servidor para usar ${providerMeta.label}. Configura la clave en Settings > Secrets o cambia de proveedor y reintenta sin volver a subir el video.`,
+    });
+    return;
+  }
+
+  const forceReanalyze = Boolean(req.body?.forceReanalyze);
+  const { job, deduplicated } = enqueueJob({
+    projectId,
+    userId: req.user!.id,
+    type: 'auto_edit',
+    idempotencyKey: `auto_edit:${projectId}`,
+    payload: {
+      provider: selectedAi.provider,
+      model: selectedAi.model,
+      forceReanalyze,
+    },
+    maxAttempts: 1,
+  });
+
   res.status(202).json({ job, deduplicated });
 });
 

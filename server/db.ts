@@ -135,11 +135,108 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_usage_project ON usage_logs(project_id);
 `);
 
-export function recoverInterruptedJobs(): void {
-  const now = new Date().toISOString();
-  db.prepare(
-    `UPDATE jobs
-     SET status = 'failed', phase = 'Error', error = 'Proceso interrumpido por reinicio del servidor. Puedes reintentar.', updated_at = ?
-     WHERE status IN ('running', 'queued')`
-  ).run(now);
+export const JOB_LEASE_MS = 45_000;
+
+function ensureJobLeaseColumns(): void {
+  const cols = db.prepare(`PRAGMA table_info(jobs)`).all() as Array<{ name: string }>;
+  const names = new Set(cols.map((c) => c.name));
+  if (!names.has('worker_id')) {
+    db.exec(`ALTER TABLE jobs ADD COLUMN worker_id TEXT`);
+  }
+  if (!names.has('heartbeat_at')) {
+    db.exec(`ALTER TABLE jobs ADD COLUMN heartbeat_at TEXT`);
+  }
+  if (!names.has('lease_expires_at')) {
+    db.exec(`ALTER TABLE jobs ADD COLUMN lease_expires_at TEXT`);
+  }
+}
+
+ensureJobLeaseColumns();
+
+export interface QueueRecoverySummary {
+  preservedQueued: number;
+  preservedRunningActiveLease: number;
+  requeuedExpired: number;
+  failedExpired: number;
+}
+
+/**
+ * Safe multi-process queue recovery:
+ * - Preserves ALL 'queued' jobs untouched across web server / worker restarts.
+ * - Preserves ALL 'running' jobs whose worker lease (lease_expires_at) is still fresh
+ *   (so an active render running in another worker process can finish cleanly).
+ * - Only recovers 'running' jobs whose lease has expired (or belonged to currentWorkerId):
+ *   re-queues them if attempts < max_attempts, otherwise marks them failed with a clear message.
+ */
+export function recoverInterruptedJobs(currentWorkerId?: string): QueueRecoverySummary {
+  const nowIso = new Date().toISOString();
+
+  const preservedQueuedRow = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM jobs WHERE status = 'queued'`)
+    .get() as { cnt?: number };
+
+  const preservedActiveRow = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM jobs
+       WHERE status = 'running'
+         AND lease_expires_at IS NOT NULL
+         AND lease_expires_at > ?
+         AND (? IS NULL OR worker_id IS NULL OR worker_id != ?)`
+    )
+    .get(nowIso, currentWorkerId ?? null, currentWorkerId ?? null) as { cnt?: number };
+
+  // Find stale running jobs (expired lease, legacy null lease, or explicitly belonging to this restarted worker)
+  const staleRunning = db
+    .prepare(
+      `SELECT id, attempts, max_attempts FROM jobs
+       WHERE status = 'running'
+         AND (
+           lease_expires_at IS NULL
+           OR lease_expires_at <= ?
+           OR (? IS NOT NULL AND worker_id = ?)
+         )`
+    )
+    .all(nowIso, currentWorkerId ?? null, currentWorkerId ?? null) as Array<{
+    id: string;
+    attempts: number;
+    max_attempts: number;
+  }>;
+
+  let requeuedExpired = 0;
+  let failedExpired = 0;
+
+  for (const job of staleRunning) {
+    if (Number(job.attempts || 0) < Number(job.max_attempts || 2)) {
+      db.prepare(
+        `UPDATE jobs
+         SET status = 'queued',
+             worker_id = NULL,
+             heartbeat_at = NULL,
+             lease_expires_at = NULL,
+             updated_at = ?
+         WHERE id = ? AND status = 'running'`
+      ).run(nowIso, job.id);
+      requeuedExpired++;
+    } else {
+      db.prepare(
+        `UPDATE jobs
+         SET status = 'failed',
+             phase = 'Error',
+             error = 'El proceso se detuvo antes de finalizar. Puedes reintentar sin volver a subir el video.',
+             worker_id = NULL,
+             heartbeat_at = NULL,
+             lease_expires_at = NULL,
+             updated_at = ?
+         WHERE id = ? AND status = 'running'`
+      ).run(nowIso, job.id);
+      failedExpired++;
+    }
+  }
+
+  return {
+    preservedQueued: Number(preservedQueuedRow?.cnt || 0),
+    preservedRunningActiveLease: Number(preservedActiveRow?.cnt || 0),
+    requeuedExpired,
+    failedExpired,
+  };
 }

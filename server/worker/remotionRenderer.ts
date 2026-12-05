@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { bundle } from '@remotion/bundler';
-import { ensureBrowser, makeCancelSignal, renderMedia, selectComposition } from '@remotion/renderer';
+import { makeCancelSignal, renderMedia, selectComposition } from '@remotion/renderer';
 import { APP_ROOT, FONTS_DIR, findRemotionBrowserExecutable } from '../config.ts';
 import type { MotionGraphicItem, SubtitleCue, SubtitleStyle } from '../../shared/types.ts';
 
@@ -53,18 +53,7 @@ export async function renderRemotionOverlay(params: RenderRemotionOverlayParams)
   outputWebmPath: string;
   renderSeconds: number;
 }> {
-  let browserExecutable = findRemotionBrowserExecutable();
-  if (!browserExecutable) {
-    try {
-      const ensured = await ensureBrowser();
-      browserExecutable =
-        ensured && 'path' in ensured && typeof ensured.path === 'string'
-          ? ensured.path
-          : findRemotionBrowserExecutable();
-    } catch {
-      browserExecutable = null;
-    }
-  }
+  const browserExecutable = findRemotionBrowserExecutable();
   if (!browserExecutable) {
     throw new Error(
       'Falta infraestructura de renderizado Remotion (Chrome Headless Shell / Chromium no detectado en el worker). Despliega el worker con worker/Dockerfile antes de exportar Motion Graphics.'

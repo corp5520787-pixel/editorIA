@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { db } from '../db.ts';
+import { db, JOB_LEASE_MS, recoverInterruptedJobs } from '../db.ts';
 import { LIMITS } from '../config.ts';
 import {
   getBrollFilePath,
@@ -71,6 +71,8 @@ export function listProjectJobs(projectId: string, userId: string): JobRecord[] 
   return rows.map(rowToJob);
 }
 
+export const WORKER_ID = `wrk_${process.pid}_${crypto.randomUUID().slice(0, 8)}`;
+
 export function enqueueJob(params: {
   projectId: string;
   userId: string;
@@ -79,29 +81,45 @@ export function enqueueJob(params: {
   payload?: Record<string, unknown>;
   maxAttempts?: number;
 }): { job: JobRecord; deduplicated: boolean } {
-  // Prevent duplicate active jobs for same project + type (or matching idempotency key)
-  const existing = params.idempotencyKey
+  // Prevent duplicate active jobs for same project + idempotency key, OR overlapping auto_edit/analysis/export
+  const existingByKey = params.idempotencyKey
     ? (db
         .prepare(
           `SELECT * FROM jobs WHERE project_id = ? AND user_id = ? AND idempotency_key = ? AND status IN ('queued', 'running') LIMIT 1`
         )
         .get(params.projectId, params.userId, params.idempotencyKey) as Record<string, unknown> | undefined)
-    : (db
-        .prepare(
-          `SELECT * FROM jobs WHERE project_id = ? AND user_id = ? AND type = ? AND status IN ('queued', 'running') LIMIT 1`
-        )
-        .get(params.projectId, params.userId, params.type) as Record<string, unknown> | undefined);
+    : undefined;
 
-  if (existing) {
-    return { job: rowToJob(existing), deduplicated: true };
+  if (existingByKey) {
+    return { job: rowToJob(existingByKey), deduplicated: true };
+  }
+
+  // Also prevent starting a second auto_edit or colliding transcribe/export while an auto_edit is active on the project
+  const existingCollision =
+    params.type === 'auto_edit'
+      ? (db
+          .prepare(
+            `SELECT * FROM jobs WHERE project_id = ? AND user_id = ? AND type IN ('auto_edit', 'transcribe_and_plan', 'render_export') AND status IN ('queued', 'running') LIMIT 1`
+          )
+          .get(params.projectId, params.userId) as Record<string, unknown> | undefined)
+      : (db
+          .prepare(
+            `SELECT * FROM jobs WHERE project_id = ? AND user_id = ? AND type IN (?, 'auto_edit') AND status IN ('queued', 'running') LIMIT 1`
+          )
+          .get(params.projectId, params.userId, params.type) as Record<string, unknown> | undefined);
+
+  if (existingCollision) {
+    return { job: rowToJob(existingCollision), deduplicated: true };
   }
 
   const now = new Date().toISOString();
   const id = `job_${crypto.randomUUID().slice(0, 12)}`;
   const initialPhase: JobPhase =
-    params.type === 'render_preview' || params.type === 'render_export'
-      ? 'Renderizando'
-      : 'Analizando';
+    params.type === 'auto_edit'
+      ? 'Transcribiendo'
+      : params.type === 'render_preview' || params.type === 'render_export'
+        ? 'Generando MP4'
+        : 'Analizando';
 
   db.prepare(
     `INSERT INTO jobs (id, project_id, user_id, type, status, phase, progress, attempts, max_attempts, idempotency_key, payload_json, created_at, updated_at)
@@ -112,7 +130,7 @@ export function enqueueJob(params: {
     params.userId,
     params.type,
     initialPhase,
-    params.maxAttempts ?? 2,
+    params.maxAttempts ?? (params.type === 'auto_edit' ? 1 : 2),
     params.idempotencyKey || null,
     JSON.stringify(params.payload || {}),
     now,
@@ -155,12 +173,29 @@ function isJobCancelled(jobId: string): boolean {
 
 function updateJobProgress(jobId: string, phase: JobPhase, progress: number | null): void {
   if (isJobCancelled(jobId)) return;
-  db.prepare(`UPDATE jobs SET phase = ?, progress = ?, updated_at = ? WHERE id = ? AND status = 'running'`).run(
-    phase,
-    progress,
-    new Date().toISOString(),
-    jobId
-  );
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const leaseIso = new Date(now + JOB_LEASE_MS).toISOString();
+  db.prepare(
+    `UPDATE jobs SET phase = ?, progress = ?, heartbeat_at = ?, lease_expires_at = ?, updated_at = ? WHERE id = ? AND status = 'running'`
+  ).run(phase, progress, nowIso, leaseIso, nowIso, jobId);
+}
+
+function startLeaseHeartbeat(jobId: string): () => void {
+  const timer = setInterval(() => {
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    const leaseIso = new Date(now + JOB_LEASE_MS).toISOString();
+    try {
+      db.prepare(
+        `UPDATE jobs SET heartbeat_at = ?, lease_expires_at = ? WHERE id = ? AND status = 'running' AND worker_id = ?`
+      ).run(nowIso, leaseIso, jobId, WORKER_ID);
+    } catch {
+      // ignore transient sqlite busy
+    }
+  }, 10_000);
+  timer.unref?.();
+  return () => clearInterval(timer);
 }
 
 function recordUsage(params: {
@@ -325,10 +360,63 @@ async function runDetectSilencesJob(job: JobRecord): Promise<Record<string, unkn
   };
 }
 
-async function runTranscribeAndPlanJob(job: JobRecord): Promise<Record<string, unknown>> {
+function applyIntentionalPauseProtection(
+  silences: SilenceInterval[],
+  intentionalPauses: Array<{ clipId: string; start: number; end: number; reason: string }>
+): SilenceInterval[] {
+  if (intentionalPauses.length === 0) return silences;
+  return silences.map((s) => {
+    const match = intentionalPauses.find(
+      (p) => p.clipId === s.clipId && !(s.end < p.start - 0.35 || s.start > p.end + 0.35)
+    );
+    if (!match) return s;
+    return {
+      ...s,
+      action: 'keep',
+      needsReview: false,
+      reason: `Pausa intencional preservada: ${match.reason}`,
+    };
+  });
+}
+
+async function runTranscribeAndPlanPipeline(
+  job: JobRecord,
+  options?: {
+    progressScale?: { start: number; end: number };
+    reuseExistingTranscript?: boolean;
+    skipIfPlanReady?: boolean;
+  }
+): Promise<Record<string, unknown>> {
   const { settings, plan, clips, brollAssets } = loadProjectBundle(job.projectId, job.userId);
   if (clips.length === 0) {
     throw new Error('Sube al menos un video antes de ejecutar el análisis con IA.');
+  }
+
+  const pStart = options?.progressScale?.start ?? 0;
+  const pEnd = options?.progressScale?.end ?? 100;
+  const mapPct = (localPct: number) =>
+    Math.max(pStart, Math.min(pEnd, Math.round(pStart + ((pEnd - pStart) * localPct) / 100)));
+
+  // If retrying an auto_edit whose AI plan already succeeded for these exact clips, avoid re-charging AI
+  const allClipsTranscribed = clips.every(
+    (c) => !c.metadata.hasAudio || typeof plan.rawTranscriptByClip?.[c.id] === 'string'
+  );
+  const planHasContent =
+    Boolean(plan.analysisModel) &&
+    allClipsTranscribed &&
+    (plan.subtitles.length > 0 || plan.decisions.length > 0 || plan.motionGraphics.length > 0);
+
+  if (options?.skipIfPlanReady && planHasContent) {
+    updateJobProgress(job.id, 'Preparando la edición', mapPct(95));
+    return {
+      reusedExistingPlan: true,
+      subtitlesCount: plan.subtitles.length,
+      titlesCount: plan.titles.length,
+      zoomsCount: plan.zooms.length,
+      brollCount: plan.brollPlacements.length,
+      motionGraphicsCount: plan.motionGraphics.length,
+      silencesCount: plan.silences.length,
+    };
   }
 
   const workDir = path.join(getProjectSubdir(job.userId, job.projectId, 'work'), job.id);
@@ -342,7 +430,7 @@ async function runTranscribeAndPlanJob(job: JobRecord): Promise<Record<string, u
   }
 
   // Phase 1: Real audio silence analysis + keyframe extraction
-  updateJobProgress(job.id, 'Analizando', 10);
+  updateJobProgress(job.id, 'Transcribiendo', mapPct(8));
   const allSilences: SilenceInterval[] = [];
   const framesByClip = new Map<string, Array<{ timeSec: number; filePath: string }>>();
 
@@ -371,46 +459,62 @@ async function runTranscribeAndPlanJob(job: JobRecord): Promise<Record<string, u
       frameCount
     );
     framesByClip.set(clip.id, frames);
-    updateJobProgress(job.id, 'Analizando', 10 + Math.round(((i + 1) / clips.length) * 20));
+    updateJobProgress(job.id, 'Transcribiendo', mapPct(8 + Math.round(((i + 1) / clips.length) * 18)));
   }
 
-  // Phase 2: Real audio transcription with Gemini
-  updateJobProgress(job.id, 'Transcribiendo', 35);
-  const allCues: SubtitleCue[] = [];
-  const rawTranscriptByClip: Record<string, string> = {};
-  let transcribeModelUsed: string | null = null;
+  // Phase 2: Real audio transcription (reuse cached transcript if retrying after an AI editorial error)
+  updateJobProgress(job.id, 'Transcribiendo', mapPct(28));
+  let allCues: SubtitleCue[] = [];
+  let rawTranscriptByClip: Record<string, string> = {};
+  let transcribeModelUsed: string | null = plan.transcribeModel || null;
 
-  for (let i = 0; i < clips.length; i++) {
-    if (isJobCancelled(job.id)) throw new Error('Trabajo cancelado por el usuario.');
-    const clip = clips[i];
-    if (!clip.metadata.hasAudio) {
-      rawTranscriptByClip[clip.id] = '';
-      continue;
+  if (options?.reuseExistingTranscript && allClipsTranscribed && plan.subtitles.length > 0) {
+    allCues = plan.subtitles;
+    rawTranscriptByClip = { ...plan.rawTranscriptByClip };
+    updateJobProgress(job.id, 'Transcribiendo', mapPct(58));
+  } else {
+    for (let i = 0; i < clips.length; i++) {
+      if (isJobCancelled(job.id)) throw new Error('Trabajo cancelado por el usuario.');
+      const clip = clips[i];
+      if (!clip.metadata.hasAudio) {
+        rawTranscriptByClip[clip.id] = '';
+        continue;
+      }
+
+      const clipPath = getClipFilePath(job.userId, job.projectId, clip.storedFilename);
+      const audioOut = path.join(workDir, `audio_${clip.id}.mp3`);
+      await extractAudioForTranscription(clipPath, audioOut);
+
+      const tResult = await transcribeClipForProvider({
+        provider: settings.aiAnalysis.provider,
+        clip,
+        audioMp3Path: audioOut,
+        rawSilences: rawSilencesByClip.get(clip.id) || [],
+      });
+
+      transcribeModelUsed = tResult.transcribeModel;
+      rawTranscriptByClip[clip.id] = tResult.transcriptText;
+      allCues.push(...tResult.cues);
+
+      for (const u of tResult.usages) {
+        recordUsage({ projectId: job.projectId, userId: job.userId, kind: 'ai', usage: u });
+      }
+      updateJobProgress(job.id, 'Transcribiendo', mapPct(28 + Math.round(((i + 1) / clips.length) * 32)));
     }
 
-    const clipPath = getClipFilePath(job.userId, job.projectId, clip.storedFilename);
-    const audioOut = path.join(workDir, `audio_${clip.id}.mp3`);
-    await extractAudioForTranscription(clipPath, audioOut);
-
-    const tResult = await transcribeClipForProvider({
-      provider: settings.aiAnalysis.provider,
-      clip,
-      audioMp3Path: audioOut,
-      rawSilences: rawSilencesByClip.get(clip.id) || [],
+    // Checkpoint transcript & silences immediately so a provider failure in Phase 3 doesn't waste transcription
+    const checkpointPlan = resyncEditPlan(clips, settings, {
+      ...plan,
+      silences: allSilences,
+      subtitles: allCues,
+      rawTranscriptByClip,
+      transcribeModel: transcribeModelUsed,
     });
-
-    transcribeModelUsed = tResult.transcribeModel;
-    rawTranscriptByClip[clip.id] = tResult.transcriptText;
-    allCues.push(...tResult.cues);
-
-    for (const u of tResult.usages) {
-      recordUsage({ projectId: job.projectId, userId: job.userId, kind: 'ai', usage: u });
-    }
-    updateJobProgress(job.id, 'Transcribiendo', 35 + Math.round(((i + 1) / clips.length) * 30));
+    saveProjectState(job.projectId, settings, checkpointPlan);
   }
 
-  // Phase 3: Structured Editorial Plan with selected AI provider (Gemini / DeepSeek / OpenAI Codex / Claude), validated with Zod
-  updateJobProgress(job.id, 'Preparando edición', 72);
+  // Phase 3: Structured Editorial Plan with selected AI provider (DeepSeek / Gemini / OpenAI / Claude)
+  updateJobProgress(job.id, 'Preparando la edición', mapPct(66));
   if (isJobCancelled(job.id)) throw new Error('Trabajo cancelado por el usuario.');
 
   const editorial = await generateEditorialPlanWithSelectedProvider({
@@ -436,15 +540,16 @@ async function runTranscribeAndPlanJob(job: JobRecord): Promise<Record<string, u
     }
   }
 
-  // Re-apply silence rules in case a clip was newly classified as grabacion_pantalla
-  const finalSilences: SilenceInterval[] = [];
+  // Re-apply silence rules + protect intentional pauses before punchlines
+  let finalSilences: SilenceInterval[] = [];
   for (const clip of updatedClips) {
     const raw = rawSilencesByClip.get(clip.id) || [];
     finalSilences.push(...buildSilenceIntervalsForClip(clip, raw, settings.silences, existingMap));
   }
+  finalSilences = applyIntentionalPauseProtection(finalSilences, editorial.intentionalPauseWindows || []);
 
   // Phase 3b: Auto-fetch & attach real licensed stock B-roll assets for every AI B-roll moment
-  updateJobProgress(job.id, 'Preparando edición', 84);
+  updateJobProgress(job.id, 'Preparando la edición', mapPct(84));
   if (isJobCancelled(job.id)) throw new Error('Trabajo cancelado por el usuario.');
 
   const brollResult = await autoFulfillBrollPlacements({
@@ -454,7 +559,7 @@ async function runTranscribeAndPlanJob(job: JobRecord): Promise<Record<string, u
     brollEnabled: settings.broll.enabled,
   });
 
-  // Apply AI importantWords onto synchronized subtitle cues so highlighted subtitles come alive across the full video
+  // Apply AI importantWords onto synchronized subtitle cues so highlighted subtitles come alive
   const importantSet = new Set(
     (editorial.importantWords || [])
       .map((w) => w.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, ''))
@@ -520,14 +625,34 @@ async function runTranscribeAndPlanJob(job: JobRecord): Promise<Record<string, u
     brollAutoImportedCount: brollResult.importedAssets.length,
     motionGraphicsCount: nextPlan.motionGraphics.length,
     silencesCount: nextPlan.silences.length,
+    intentionalPausesPreserved: (editorial.intentionalPauseWindows || []).length,
+    protectedVisualRangesCount: (editorial.protectedVisualRanges || []).length,
   };
 }
 
-async function runRenderJob(job: JobRecord, kind: 'preview' | 'export'): Promise<Record<string, unknown>> {
+async function runTranscribeAndPlanJob(job: JobRecord): Promise<Record<string, unknown>> {
+  return runTranscribeAndPlanPipeline(job, {
+    progressScale: { start: 0, end: 100 },
+    reuseExistingTranscript: false,
+    skipIfPlanReady: false,
+  });
+}
+
+async function runRenderJob(
+  job: JobRecord,
+  kind: 'preview' | 'export',
+  options?: { progressScale?: { start: number; end: number }; phaseLabel?: JobPhase }
+): Promise<Record<string, unknown>> {
   const { settings, plan, clips, brollAssets } = loadProjectBundle(job.projectId, job.userId);
   if (clips.length === 0) {
     throw new Error('No hay videos en este proyecto para renderizar.');
   }
+
+  const pStart = options?.progressScale?.start ?? 0;
+  const pEnd = options?.progressScale?.end ?? 100;
+  const phaseLabel: JobPhase = options?.phaseLabel || (kind === 'export' ? 'Generando MP4' : 'Renderizando');
+  const mapPct = (localPct: number) =>
+    Math.max(pStart, Math.min(pEnd, Math.round(pStart + ((pEnd - pStart) * localPct) / 100)));
 
   // Always ensure plan is freshly synchronized before rendering
   const syncedPlan = resyncEditPlan(clips, settings, plan);
@@ -551,7 +676,7 @@ async function runRenderJob(job: JobRecord, kind: 'preview' | 'export'): Promise
   const outputMp4Path = getExportFilePath(job.userId, job.projectId, mp4Filename);
   const outputSrtPath = path.join(exportsDir, srtFilename);
 
-  updateJobProgress(job.id, 'Renderizando', 2);
+  updateJobProgress(job.id, phaseLabel, mapPct(2));
 
   const { verification, ffmpegSeconds } = await renderEditPlan({
     jobId: job.id,
@@ -564,7 +689,7 @@ async function runRenderJob(job: JobRecord, kind: 'preview' | 'export'): Promise
     workDir,
     outputMp4Path,
     outputSrtPath,
-    onProgress: (pct) => updateJobProgress(job.id, 'Renderizando', pct),
+    onProgress: (pct) => updateJobProgress(job.id, phaseLabel, mapPct(pct)),
   });
 
   const now = new Date().toISOString();
@@ -610,23 +735,86 @@ async function runRenderJob(job: JobRecord, kind: 'preview' | 'export'): Promise
   };
 }
 
+async function runAutoEditJob(job: JobRecord): Promise<Record<string, unknown>> {
+  const rawPayloadRow = db.prepare('SELECT payload_json FROM jobs WHERE id = ?').get(job.id) as
+    | { payload_json?: string }
+    | undefined;
+  let payload: Record<string, unknown> = {};
+  try {
+    payload = rawPayloadRow?.payload_json ? JSON.parse(rawPayloadRow.payload_json) : {};
+  } catch {
+    payload = {};
+  }
+
+  const forceReanalyze = Boolean(payload.forceReanalyze);
+
+  // Chained phases 1-3: Transcribiendo + Preparando la edición (0% -> 58%)
+  const analysisResult = await runTranscribeAndPlanPipeline(job, {
+    progressScale: { start: 2, end: 58 },
+    reuseExistingTranscript: !forceReanalyze,
+    skipIfPlanReady: !forceReanalyze,
+  });
+
+  if (isJobCancelled(job.id)) {
+    throw new Error('Trabajo cancelado por el usuario.');
+  }
+
+  // Chained phase 4: Generando MP4 (60% -> 99%)
+  const renderResult = await runRenderJob(job, 'export', {
+    progressScale: { start: 60, end: 99 },
+    phaseLabel: 'Generando MP4',
+  });
+
+  return {
+    ...analysisResult,
+    ...renderResult,
+    chainedAutoEdit: true,
+  };
+}
+
 let activeWorkers = 0;
 let loopStarted = false;
+let lastLeaseSweepAt = 0;
 
 function isNonRetryableError(message: string): boolean {
   const lower = message.toLowerCase();
   return (
     lower.includes('cancelado') ||
     lower.includes('gemini_api_key') ||
+    lower.includes('deepseek_api_key') ||
+    lower.includes('openai_api_key') ||
+    lower.includes('anthropic_api_key') ||
+    lower.includes('falta configurar') ||
     lower.includes('permission_denied') ||
     lower.includes('api_key_invalid') ||
+    lower.includes('invalid_api_key') ||
+    lower.includes('unauthorized') ||
+    lower.includes('401') ||
+    lower.includes('402') ||
+    lower.includes('403') ||
+    lower.includes('insufficient') ||
+    lower.includes('créditos') ||
+    lower.includes('saldo') ||
+    lower.includes('prepayment') ||
     lower.includes('no encontrado') ||
-    lower.includes('sube al menos')
+    lower.includes('sube al menos') ||
+    lower.includes('remotion')
   );
 }
 
 async function pollAndRunNextJob(): Promise<void> {
   if (activeWorkers >= LIMITS.workerConcurrency) return;
+
+  // Periodically sweep truly expired worker leases without touching live workers or queued jobs
+  const nowMs = Date.now();
+  if (nowMs - lastLeaseSweepAt > 20_000) {
+    lastLeaseSweepAt = nowMs;
+    try {
+      recoverInterruptedJobs();
+    } catch {
+      // ignore transient sqlite busy
+    }
+  }
 
   const row = db
     .prepare(`SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1`)
@@ -635,17 +823,26 @@ async function pollAndRunNextJob(): Promise<void> {
   if (!row) return;
 
   const jobId = String(row.id);
-  const now = new Date().toISOString();
+  const nowIso = new Date(nowMs).toISOString();
+  const leaseIso = new Date(nowMs + JOB_LEASE_MS).toISOString();
   const claim = db
     .prepare(
-      `UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE id = ? AND status = 'queued'`
+      `UPDATE jobs
+       SET status = 'running',
+           attempts = attempts + 1,
+           worker_id = ?,
+           heartbeat_at = ?,
+           lease_expires_at = ?,
+           updated_at = ?
+       WHERE id = ? AND status = 'queued'`
     )
-    .run(now, jobId);
+    .run(WORKER_ID, nowIso, leaseIso, nowIso, jobId);
 
   if (claim.changes === 0) return;
 
   activeWorkers++;
   const job = getJobById(jobId)!;
+  const stopHeartbeat = startLeaseHeartbeat(jobId);
 
   try {
     let result: Record<string, unknown>;
@@ -657,14 +854,26 @@ async function pollAndRunNextJob(): Promise<void> {
       result = await runRenderJob(job, 'preview');
     } else if (job.type === 'render_export') {
       result = await runRenderJob(job, 'export');
+    } else if (job.type === 'auto_edit') {
+      result = await runAutoEditJob(job);
     } else {
       throw new Error(`Tipo de trabajo desconocido: ${job.type}`);
     }
 
     if (!isJobCancelled(job.id)) {
+      const donePhase: JobPhase = job.type === 'auto_edit' || job.type === 'render_export' ? 'Listo' : 'Completado';
       db.prepare(
-        `UPDATE jobs SET status = 'completed', phase = 'Completado', progress = 100, result_json = ?, error = NULL, updated_at = ? WHERE id = ?`
-      ).run(JSON.stringify(result), new Date().toISOString(), job.id);
+        `UPDATE jobs
+         SET status = 'completed',
+             phase = ?,
+             progress = 100,
+             result_json = ?,
+             error = NULL,
+             worker_id = NULL,
+             lease_expires_at = NULL,
+             updated_at = ?
+         WHERE id = ?`
+      ).run(donePhase, JSON.stringify(result), new Date().toISOString(), job.id);
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Error inesperado en el worker.';
@@ -675,15 +884,30 @@ async function pollAndRunNextJob(): Promise<void> {
 
       if (canRetry) {
         db.prepare(
-          `UPDATE jobs SET status = 'queued', phase = 'Analizando', error = ?, updated_at = ? WHERE id = ?`
+          `UPDATE jobs
+           SET status = 'queued',
+               phase = 'Preparando la edición',
+               error = ?,
+               worker_id = NULL,
+               lease_expires_at = NULL,
+               updated_at = ?
+           WHERE id = ?`
         ).run(`Reintento automático tras error: ${message}`, new Date().toISOString(), job.id);
       } else {
         db.prepare(
-          `UPDATE jobs SET status = 'failed', phase = 'Error', error = ?, updated_at = ? WHERE id = ?`
+          `UPDATE jobs
+           SET status = 'failed',
+               phase = 'Error',
+               error = ?,
+               worker_id = NULL,
+               lease_expires_at = NULL,
+               updated_at = ?
+           WHERE id = ?`
         ).run(message, new Date().toISOString(), job.id);
       }
     }
   } finally {
+    stopHeartbeat();
     activeWorkers--;
     setImmediate(() => {
       void pollAndRunNextJob();

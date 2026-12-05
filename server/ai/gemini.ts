@@ -313,6 +313,8 @@ export interface EditorialPlanGenerationResult {
   zooms: ZoomEvent[];
   brollPlacements: BrollPlacement[];
   motionGraphics: MotionGraphicItem[];
+  intentionalPauseWindows: Array<{ clipId: string; start: number; end: number; reason: string }>;
+  protectedVisualRanges: Array<{ clipId: string; start: number; end: number; reason: string }>;
   usage: TokenUsage;
   model: string;
 }
@@ -381,15 +383,15 @@ Estructura esperada:
   "suggestedSubtitleReason": "string",
   "importantWords": ["palabra1", "palabra2"],
   "actions": [{
-    "type": "zoom"|"title"|"broll"|"chapter"|"safe_zone",
+    "type": "zoom"|"title"|"broll"|"chapter"|"safe_zone"|"intentional_pause",
     "clipId": "string",
     "sourceStart": 0,
     "sourceEnd": 3.0,
     "reason": "string",
     "confidence": 0.9,
-    "scale": 1.14,
+    "scale": 1.12,
     "anchorX": 0.5,
-    "anchorY": 0.4,
+    "anchorY": 0.35,
     "titleText": "string",
     "subtitleText": "string",
     "position": "superior"|"central"|"inferior",
@@ -478,10 +480,11 @@ ${transcriptLines.length > 0 ? transcriptLines.join('\n') : '(Sin transcripción
 
 Objetivo de EDICIÓN COMPLETA (cubre el 100% del video de 0s a ${totalDurationSec.toFixed(1)}s):
 1. COBERTURA TOTAL: Distribuye las acciones y animaciones de forma equilibrada a lo largo de los 4 tramos del video (0–25%, 25–50%, 50–75% y 75–100%). Genera hasta ${targetActionsMax} elementos en "actions" y hasta ${targetMgMax} elementos en "motionGraphics" para que el ritmo nunca decaiga.
-2. CLASIFICACIÓN: Clasifica cada clip como persona_camara, grabacion_pantalla o video_mixto según fotogramas y contenido.
-3. B-ROLL AUTOMÁTICO CONTEXTUAL (type="broll"): Incluye al menos ${targetBrollMin} momentos de B-roll repartidos a lo largo de todo el video (cada ~14–22s, duración 2.5s–4.5s cada uno) que ilustren exactamente lo que se dice en ese instante. No tapes demostraciones críticas de pantalla. Pon SIEMPRE "suggestedQuery" en INGLÉS claro y visual (ej: "amazon warehouse packages", "business woman laptop charts", "money coins calculator") para que el buscador automático importe el recurso correcto.
-4. ZOOMS DE ÉNFASIS (type="zoom"): Agrega zooms dinámicos en momentos de énfasis o cambio de idea a lo largo de todo el video (sin solaparse; en grabacion_pantalla usa escala suave <= 1.12).
-5. TÍTULOS EN GRANDE Y ANIMACIONES A PANTALLA COMPLETA (en "motionGraphics"):
+2. CLASIFICACIÓN Y ZONAS PROTEGIDAS: Clasifica cada clip como persona_camara, grabacion_pantalla o video_mixto según fotogramas y contenido. Cuando se muestre un producto físico, una demostración manual o una pantalla/interfaz clave, agrega una acción type="safe_zone" cubriendo ese intervalo exacto para protegerlo y NO pongas B-roll ni fullscreen_scene encima.
+3. PAUSAS INTENCIONALES (type="intentional_pause"): Una pausa breve antes de un remate, revelación, chiste o frase de impacto puede ser intencional. Si identificas en la transcripción un momento donde una pausa previa potencia el remate, marca ese tramo como type="intentional_pause" para que el editor conserve esa pausa en lugar de cortarla.
+4. B-ROLL AUTOMÁTICO CONTEXTUAL (type="broll"): Incluye al menos ${targetBrollMin} momentos de B-roll repartidos a lo largo del video (cada ~14–22s, duración 2.5s–4.5s cada uno) que ilustren exactamente lo que se dice en ese instante, evitando siempre cualquier tramo con producto o demostración en pantalla (safe_zone / grabacion_pantalla). Pon SIEMPRE "suggestedQuery" en INGLÉS claro y visual (ej: "amazon warehouse packages", "business woman laptop charts", "money coins calculator") para que el buscador automático importe el recurso correcto.
+5. ZOOMS CONSERVADORES DE ÉNFASIS (type="zoom"): Agrega zooms limpios en momentos de énfasis o cambio de idea (sin solaparse). Como el sistema aún no realiza seguimiento facial automático, usa siempre encuadre conservador (scale entre 1.06 y 1.14 en persona_camara con anchorX=0.5, anchorY=0.35; en grabacion_pantalla scale <= 1.10).
+6. TÍTULOS EN GRANDE Y ANIMACIONES A PANTALLA COMPLETA (en "motionGraphics"):
    Combina activamente las 8 plantillas deterministas de Remotion según lo que diga el audio (NUNCA generes código ni inventes datos que no se mencionen):
    - "fullscreen_title": TÍTULO EN GRANDE A PANTALLA COMPLETA (ideal para el gancho inicial 0s–3s, grandes afirmaciones o cambios de bloque; usa eyebrow, title en 2-6 palabras impactantes, highlightedWords, subtitle).
    - "fullscreen_scene": ANIMACIÓN A PANTALLA COMPLETA tipo escena explicativa / cutaway visual (2.8s–4.5s). Elige visualStyle:
@@ -495,9 +498,9 @@ Objetivo de EDICIÓN COMPLETA (cubre el 100% del video de 0s a ${totalDurationSe
    - "lower_third": rótulo del presentador o tema al inicio o cambio de bloque (name, role, tag).
    - "highlighted_subtitle": frase destacada clave en tarjeta (text, highlightedWords).
    - "visual_callout": llamada con flecha e icono (label, detail, arrowDirection, icon, anchorX, anchorY, useLottieAccent).
-   Asegúrate de incluir al menos 1 "fullscreen_title" de alto impacto y al menos 2 "fullscreen_scene" repartidas a lo largo del video, evitando que dos motionGraphics se solapen en tiempo y evitando solapar un fullscreen_scene encima de un B-roll en el mismo segundo.
-6. PALABRAS CLAVE PARA SUBTÍTULOS: Devuelve en "importantWords" entre 10 y 25 palabras importantes realmente dichas en la transcripción para resaltarlas en los subtítulos sincronizados.
-7. VALIDEZ: Todos los tiempos sourceStart y sourceEnd deben estar estrictamente dentro de [0, durationSec] del clipId correspondiente.`;
+   Asegúrate de incluir al menos 1 "fullscreen_title" de alto impacto y al menos 1–2 "fullscreen_scene" repartidas a lo largo del video (según la duración), evitando que dos motionGraphics se solapen en tiempo y evitando solapar un fullscreen_scene encima de un B-roll o de una zona protegida (safe_zone).
+7. PALABRAS CLAVE PARA SUBTÍTULOS: Devuelve en "importantWords" entre 10 y 25 palabras importantes realmente dichas en la transcripción para resaltarlas en los subtítulos sincronizados.
+8. VALIDEZ: Todos los tiempos sourceStart y sourceEnd deben estar estrictamente dentro de [0, durationSec] del clipId correspondiente.`;
 }
 
 export async function generateEditorialPlanWithGemini(
@@ -571,7 +574,7 @@ export async function generateEditorialPlanWithGemini(
               properties: {
                 type: {
                   type: Type.STRING,
-                  enum: ['zoom', 'title', 'broll', 'chapter', 'safe_zone'],
+                  enum: ['zoom', 'title', 'broll', 'chapter', 'safe_zone', 'intentional_pause'],
                 },
                 clipId: { type: Type.STRING },
                 sourceStart: { type: Type.NUMBER },
@@ -686,7 +689,7 @@ function cleanStrArray(val: unknown, maxItems: number, maxItemLen: number): stri
 
 const VALID_POSITIONS = new Set(['superior', 'central', 'inferior']);
 const VALID_CONTENT_TYPES = new Set(['persona_camara', 'grabacion_pantalla', 'video_mixto']);
-const VALID_ACTION_TYPES = new Set(['zoom', 'title', 'broll', 'chapter', 'safe_zone']);
+const VALID_ACTION_TYPES = new Set(['zoom', 'title', 'broll', 'chapter', 'safe_zone', 'intentional_pause']);
 const VALID_MG_TYPES = new Set([
   'chapter_title',
   'highlighted_subtitle',
@@ -897,6 +900,24 @@ export function mapValidatedEditorialPlan(
   const titles: TitleOverlay[] = [];
   const zooms: ZoomEvent[] = [];
   const brollPlacements: BrollPlacement[] = [];
+  const intentionalPauseWindows: Array<{ clipId: string; start: number; end: number; reason: string }> = [];
+  const protectedVisualRanges: Array<{ clipId: string; start: number; end: number; reason: string }> = [];
+
+  // First pass: collect safe_zone (product/demo) and intentional_pause windows so B-roll & silences respect them
+  for (const act of data.actions) {
+    const clip = clipById.get(act.clipId);
+    if (!clip) continue;
+    const start = Math.max(0, Math.min(clip.metadata.duration - 0.1, act.sourceStart));
+    const end = Math.max(start + 0.25, Math.min(clip.metadata.duration, act.sourceEnd));
+    if (act.type === 'safe_zone') {
+      protectedVisualRanges.push({ clipId: clip.id, start, end, reason: act.reason });
+    } else if (act.type === 'intentional_pause') {
+      intentionalPauseWindows.push({ clipId: clip.id, start, end, reason: act.reason });
+    }
+  }
+
+  const overlapsProtectedRange = (clipId: string, start: number, end: number): boolean =>
+    protectedVisualRanges.some((r) => r.clipId === clipId && !(end <= r.start || start >= r.end));
 
   const totalMinutes = Math.max(
     0.5,
@@ -921,10 +942,11 @@ export function mapValidatedEditorialPlan(
       if (overlaps) continue;
 
       const isScreen = (effectiveContentTypeByClip.get(clip.id) || clip.contentType) === 'grabacion_pantalla';
+      // Conservative framing while automatic face detection/tracking is not yet implemented
       const desiredScale = act.scale || params.settings.zooms.intensity;
       const clampedScale = isScreen
-        ? Math.min(1.12, Math.max(1.04, desiredScale))
-        : Math.min(1.25, Math.max(1.05, desiredScale));
+        ? Math.min(1.10, Math.max(1.04, desiredScale))
+        : Math.min(1.14, Math.max(1.06, desiredScale));
 
       zooms.push({
         id: `zoom_${crypto.randomUUID().slice(0, 8)}`,
@@ -934,9 +956,9 @@ export function mapValidatedEditorialPlan(
         timelineStart: Math.round(start * 1000) / 1000,
         timelineEnd: Math.round(end * 1000) / 1000,
         scale: Math.round(clampedScale * 100) / 100,
-        anchorX: Math.min(0.8, Math.max(0.2, act.anchorX ?? 0.5)),
-        anchorY: Math.min(0.8, Math.max(0.2, act.anchorY ?? (isScreen ? 0.5 : 0.38))),
-        reason: act.reason,
+        anchorX: 0.5,
+        anchorY: isScreen ? 0.5 : 0.35,
+        reason: `${act.reason} (Encuadre conservador sin seguimiento facial automático)`,
         confidence: Math.round(act.confidence * 100) / 100,
         enabled: params.settings.zooms.enabled && params.settings.zooms.mode !== 'desactivados',
       });
@@ -975,9 +997,11 @@ export function mapValidatedEditorialPlan(
         enabled: params.settings.titlesEnabled,
       });
     } else if (act.type === 'broll') {
-      // Protect screen demonstrations from being covered
+      // Protect screen demonstrations and product/demo safe_zone intervals from being covered by B-roll
       const effType = effectiveContentTypeByClip.get(clip.id) || clip.contentType;
       if (effType === 'grabacion_pantalla') continue;
+      if (overlapsProtectedRange(clip.id, start, end)) continue;
+
       const overlaps = brollPlacements.some(
         (b) => b.clipId === clip.id && !(end <= b.sourceStart - 0.5 || start >= b.sourceEnd + 0.5)
       );
@@ -1018,6 +1042,11 @@ export function mapValidatedEditorialPlan(
     const start = Math.max(0, Math.min(clip.metadata.duration - 0.3, mg.sourceStart));
     const end = Math.max(start + 1.5, Math.min(clip.metadata.duration, Math.min(mg.sourceEnd, start + 6.5)));
     if (end - start < 0.8) continue;
+
+    // Do not cover product/demo safe_zone intervals with full-screen cutaway scenes
+    if (mg.templateType === 'fullscreen_scene' && overlapsProtectedRange(clip.id, start, end)) {
+      continue;
+    }
 
     // Avoid overlapping motion graphics on the same clip
     const overlaps = motionGraphics.some(
@@ -1094,6 +1123,8 @@ export function mapValidatedEditorialPlan(
     zooms,
     brollPlacements,
     motionGraphics,
+    intentionalPauseWindows,
+    protectedVisualRanges,
     usage,
     model: modelLabel,
   };

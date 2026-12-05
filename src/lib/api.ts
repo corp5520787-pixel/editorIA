@@ -1,12 +1,14 @@
 import type {
+  AiAnalysisConfig,
+  AiProviderId,
   BrollAsset,
   ContentType,
   EditPlan,
   EditSettings,
   JobRecord,
   ProjectDetailResponse,
+  ProjectListItem,
   ProjectPreset,
-  ProjectRecord,
   SystemCapabilities,
   UserInfo,
 } from '../../shared/types';
@@ -28,6 +30,7 @@ export function getAuthToken(): string | null {
 
 async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers || {});
+  headers.set('X-Requested-With', 'XMLHttpRequest');
   if (authToken) {
     headers.set('Authorization', `Bearer ${authToken}`);
   }
@@ -35,7 +38,7 @@ async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
     headers.set('Content-Type', 'application/json');
   }
 
-  const resp = await fetch(url, { ...init, headers });
+  const resp = await fetch(url, { ...init, headers, credentials: 'same-origin' });
   const text = await resp.text();
   let data: unknown = {};
   try {
@@ -83,15 +86,17 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  logout: () => apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+
   me: () => apiFetch<{ user: UserInfo }>('/api/auth/me'),
 
   listProjects: () =>
-    apiFetch<{ projects: Array<ProjectRecord & { clipCount: number }> }>('/api/projects'),
+    apiFetch<{ projects: ProjectListItem[] }>('/api/projects'),
 
-  createProject: (name: string, preset: ProjectPreset) =>
+  createProject: (name: string, preset: ProjectPreset = 'reel_vertical', aiAnalysis?: AiAnalysisConfig) =>
     apiFetch<ProjectDetailResponse>('/api/projects', {
       method: 'POST',
-      body: JSON.stringify({ name, preset }),
+      body: JSON.stringify({ name, preset, ...(aiAnalysis ? { aiAnalysis } : {}) }),
     }),
 
   getProject: (id: string) => apiFetch<ProjectDetailResponse>(`/api/projects/${id}`),
@@ -116,6 +121,8 @@ export const api = {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', `/api/projects/${projectId}/clips`);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
       if (authToken) {
         xhr.setRequestHeader('Authorization', `Bearer ${authToken}`);
       }
@@ -171,6 +178,15 @@ export const api = {
       body: aiConfig ? JSON.stringify(aiConfig) : undefined,
     }),
 
+  startAutoEdit: (
+    projectId: string,
+    options?: { provider?: AiProviderId; model?: string; forceReanalyze?: boolean }
+  ) =>
+    apiFetch<{ job: JobRecord; deduplicated: boolean }>(`/api/projects/${projectId}/auto-edit`, {
+      method: 'POST',
+      body: JSON.stringify(options || {}),
+    }),
+
   renderPreview: (projectId: string) =>
     apiFetch<{ job: JobRecord; deduplicated: boolean }>(`/api/projects/${projectId}/render-preview`, {
       method: 'POST',
@@ -197,6 +213,8 @@ export const api = {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', '/api/broll');
+      xhr.withCredentials = true;
+      xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
       if (authToken) {
         xhr.setRequestHeader('Authorization', `Bearer ${authToken}`);
       }

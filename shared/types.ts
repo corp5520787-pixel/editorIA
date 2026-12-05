@@ -14,15 +14,20 @@ export type JobType =
   | 'detect_silences'
   | 'transcribe_and_plan'
   | 'render_preview'
-  | 'render_export';
+  | 'render_export'
+  | 'auto_edit';
 export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 export type JobPhase =
   | 'Subiendo'
+  | 'Subiendo video'
   | 'Analizando'
   | 'Transcribiendo'
   | 'Preparando edición'
+  | 'Preparando la edición'
   | 'Renderizando'
+  | 'Generando MP4'
   | 'Completado'
+  | 'Listo'
   | 'Error';
 
 export interface UserInfo {
@@ -314,6 +319,7 @@ export interface EditorialDecision {
   type:
     | 'silence_cut'
     | 'silence_review'
+    | 'intentional_pause'
     | 'zoom'
     | 'title'
     | 'broll'
@@ -530,6 +536,28 @@ export interface ProjectRecord {
   updatedAt: string;
 }
 
+export interface ProjectListItem extends ProjectRecord {
+  clipCount: number;
+  totalDurationSec: number;
+  latestJob: {
+    id: string;
+    type: JobType;
+    status: JobStatus;
+    phase: JobPhase;
+    progress: number | null;
+    error: string | null;
+    updatedAt: string;
+  } | null;
+  latestExport: {
+    id: string;
+    createdAt: string;
+    actualDurationSec: number;
+    width: number;
+    height: number;
+    sizeBytes: number;
+  } | null;
+}
+
 export interface ProjectDetailResponse {
   project: ProjectRecord;
   clips: ClipRecord[];
@@ -598,7 +626,7 @@ export function createDefaultSettings(preset: ProjectPreset = 'tutorial_educativ
 
   return {
     preset,
-    aspectFormat: isReel ? '9:16' : 'original',
+    aspectFormat: 'original',
     fitMode: 'ajustar_fondo',
     silences: {
       enabled: true,
@@ -608,7 +636,7 @@ export function createDefaultSettings(preset: ProjectPreset = 'tutorial_educativ
     zooms: {
       enabled: true,
       mode: isDynamic || isReel ? 'dinamicos' : 'sutiles',
-      intensity: isDynamic || isReel ? 1.15 : 1.08,
+      intensity: isDynamic || isReel ? 1.12 : 1.08,
       maxPerMinute: isDynamic || isReel ? 4 : 2,
     },
     subtitles: {
@@ -723,7 +751,7 @@ export const GeminiMotionGraphicSelectionSchema = z.object({
 });
 
 export const GeminiEditorialActionSchema = z.object({
-  type: z.enum(['zoom', 'title', 'broll', 'chapter', 'safe_zone']),
+  type: z.enum(['zoom', 'title', 'broll', 'chapter', 'safe_zone', 'intentional_pause']),
   clipId: z.string().min(1),
   sourceStart: z.number().min(0),
   sourceEnd: z.number().min(0),

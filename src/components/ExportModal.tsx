@@ -51,7 +51,7 @@ export function ExportModal({
   const finalExports = exports.filter((e) => e.kind === 'export');
   const remotionBlocked = usesRemotionLayer && !capabilities?.remotionAvailable;
   const exportBlocked =
-    !hasClips || Boolean(activeRenderJob) || !capabilities?.ffmpegAvailable || remotionBlocked;
+    !hasClips || Boolean(activeRenderJob) || !capabilities?.ffmpegAvailable;
 
   const triggerPrivateDownload = async (exportId: string) => {
     const token = await getSignedMediaToken(exportId);

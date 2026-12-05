@@ -9,28 +9,31 @@ import {
   AlertCircle,
   Check,
   Sparkles,
+  Play,
 } from 'lucide-react';
 import { api, setAuthToken } from './lib/api';
 import { AuthView } from './components/AuthView';
-import { ProjectList } from './components/ProjectList';
+import { SimpleHomeView } from './components/SimpleHomeView';
+import { SimpleJobView } from './components/SimpleJobView';
 import { ClipsAndBrollSidebar } from './components/ClipsAndBrollSidebar';
 import { VideoStage } from './components/VideoStage';
 import { Timeline } from './components/Timeline';
 import { InspectorPanel } from './components/InspectorPanel';
 import { ExportModal } from './components/ExportModal';
 import { HeaderModelMenu } from './components/HeaderModelMenu';
-import type {
-  AspectFormat,
-  BrollAsset,
-  ContentType,
-  EditPlan,
-  EditSettings,
-  FitMode,
-  ProjectDetailResponse,
-  ProjectPreset,
-  ProjectRecord,
-  SystemCapabilities,
-  UserInfo,
+import {
+  AI_PROVIDER_CATALOG,
+  type AiAnalysisConfig,
+  type AspectFormat,
+  type BrollAsset,
+  type ContentType,
+  type EditPlan,
+  type EditSettings,
+  type FitMode,
+  type ProjectDetailResponse,
+  type ProjectListItem,
+  type SystemCapabilities,
+  type UserInfo,
 } from '../shared/types';
 
 interface EditorSnapshot {
@@ -38,15 +41,81 @@ interface EditorSnapshot {
   plan: EditPlan;
 }
 
+type WorkspaceMode = 'simple' | 'advanced';
+
+const PREFERRED_AI_STORAGE_KEY = 'andres_preferred_ai_v1';
+
+function readSavedPreferredAi(): AiAnalysisConfig | null {
+  try {
+    const raw = window.localStorage.getItem(PREFERRED_AI_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AiAnalysisConfig>;
+    if (
+      parsed.provider &&
+      parsed.provider in AI_PROVIDER_CATALOG &&
+      typeof parsed.model === 'string' &&
+      parsed.model.trim().length >= 2
+    ) {
+      return { provider: parsed.provider, model: parsed.model.trim() };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function readInitialUrlRoute(): { projectId: string | null; mode: WorkspaceMode } {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const projectId = params.get('project')?.trim() || null;
+    const mode: WorkspaceMode = params.get('mode') === 'advanced' ? 'advanced' : 'simple';
+    return { projectId, mode };
+  } catch {
+    return { projectId: null, mode: 'simple' };
+  }
+}
+
+function syncUrlRoute(projectId: string | null, mode: WorkspaceMode): void {
+  try {
+    const url = new URL(window.location.href);
+    if (projectId) {
+      url.searchParams.set('project', projectId);
+      url.searchParams.set('mode', mode);
+    } else {
+      url.searchParams.delete('project');
+      url.searchParams.delete('mode');
+    }
+    window.history.replaceState({}, '', url.pathname + url.search);
+  } catch {
+    // ignore history errors inside sandboxed iframes
+  }
+}
+
+function deriveProjectNameFromFile(fileName: string): string {
+  const withoutExt = fileName.replace(/\.[^.]+$/, '').trim();
+  const cleaned = withoutExt.replace(/\s+/g, ' ').slice(0, 90);
+  return cleaned || `Video ${new Date().toLocaleDateString('es-ES')}`;
+}
+
 export default function App() {
+  const initialRoute = useRef(readInitialUrlRoute());
+
   const [capabilities, setCapabilities] = useState<SystemCapabilities | null>(null);
+  const [checkingSession, setCheckingSession] = useState(true);
   const [user, setUser] = useState<UserInfo | null>(null);
-  const [projects, setProjects] = useState<Array<ProjectRecord & { clipCount: number }>>([]);
+  const [projects, setProjects] = useState<ProjectListItem[]>([]);
   const [loadingProjects, setLoadingProjects] = useState(false);
 
-  // Active editor state
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  // Preferred AI model (respects DeepSeek by default when configured)
+  const [preferredAi, setPreferredAi] = useState<AiAnalysisConfig>(
+    () => readSavedPreferredAi() || { provider: 'deepseek', model: AI_PROVIDER_CATALOG.deepseek.defaultModel }
+  );
+
+  // Active workspace state
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(initialRoute.current.projectId);
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(initialRoute.current.mode);
   const [detail, setDetail] = useState<ProjectDetailResponse | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
   const [brollAssets, setBrollAssets] = useState<BrollAsset[]>([]);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'preview' | 'original'>('preview');
@@ -54,6 +123,18 @@ export default function App() {
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
+
+  // Simple upload & auto-edit state
+  const [uploadingFile, setUploadingFile] = useState<{
+    name: string;
+    size: number;
+    progress: number;
+    stage: string;
+  } | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [simpleImmediateError, setSimpleImmediateError] = useState<string | null>(null);
+  const [retryingAutoEdit, setRetryingAutoEdit] = useState(false);
+  const uploadInFlightRef = useRef(false);
 
   // Undo / Redo stacks
   const [undoStack, setUndoStack] = useState<EditorSnapshot[]>([]);
@@ -63,11 +144,61 @@ export default function App() {
   const refreshCapabilities = useCallback(async () => {
     const caps = await api.getCapabilities();
     setCapabilities(caps);
+    // If user has no saved preference yet, automatically prefer DeepSeek when configured
+    if (!readSavedPreferredAi()) {
+      const order: Array<'deepseek' | 'openai' | 'anthropic' | 'gemini'> = [
+        'deepseek',
+        'openai',
+        'anthropic',
+        'gemini',
+      ];
+      for (const pid of order) {
+        const found = caps.aiProviders.find((p) => p.id === pid && p.configured);
+        if (found) {
+          setPreferredAi({ provider: found.id, model: found.defaultModel });
+          break;
+        }
+      }
+    }
+  }, []);
+
+  const handleChangePreferredAi = useCallback((next: AiAnalysisConfig) => {
+    setPreferredAi(next);
+    try {
+      window.localStorage.setItem(PREFERRED_AI_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
   }, []);
 
   useEffect(() => {
     void refreshCapabilities().catch(() => {});
   }, [refreshCapabilities]);
+
+  // Restore active session from HttpOnly cookie on tab reload / revisit
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .me()
+      .then((res) => {
+        if (!cancelled) setUser(res.user);
+      })
+      .catch(() => {
+        if (!cancelled) setUser(null);
+      })
+      .finally(() => {
+        if (!cancelled) setCheckingSession(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Keep URL synced with active project & view mode so reloading returns to the same job
+  useEffect(() => {
+    if (checkingSession) return;
+    syncUrlRoute(activeProjectId, workspaceMode);
+  }, [activeProjectId, workspaceMode, checkingSession]);
 
   const refreshProjects = useCallback(async () => {
     setLoadingProjects(true);
@@ -85,12 +216,18 @@ export default function App() {
   }, []);
 
   const refreshActiveProject = useCallback(async (projId: string) => {
-    const res = await api.getProject(projId);
-    setDetail(res);
-    setSelectedClipId((prev) => {
-      if (prev && res.clips.some((c) => c.id === prev)) return prev;
-      return res.clips[0]?.id || null;
-    });
+    try {
+      const res = await api.getProject(projId);
+      setDetail(res);
+      setSelectedClipId((prev) => {
+        if (prev && res.clips.some((c) => c.id === prev)) return prev;
+        return res.clips[0]?.id || null;
+      });
+    } catch {
+      // Project may have been deleted or belongs to another user; return home cleanly
+      setActiveProjectId(null);
+      setDetail(null);
+    }
   }, []);
 
   useEffect(() => {
@@ -105,9 +242,22 @@ export default function App() {
       setUndoStack([]);
       setRedoStack([]);
       setBannerError(null);
-      void refreshActiveProject(activeProjectId);
+      setLoadingDetail(true);
+      void refreshActiveProject(activeProjectId).finally(() => setLoadingDetail(false));
     }
   }, [user, activeProjectId, refreshActiveProject]);
+
+  // Poll Mis videos list while on home screen if any project has an active job
+  const hasAnyActiveProjectJob = projects.some(
+    (p) => p.latestJob && (p.latestJob.status === 'queued' || p.latestJob.status === 'running')
+  );
+  useEffect(() => {
+    if (!user || activeProjectId || !hasAnyActiveProjectJob) return;
+    const timer = window.setInterval(() => {
+      void refreshProjects();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [user, activeProjectId, hasAnyActiveProjectJob, refreshProjects]);
 
   // Poll active background jobs while any job is queued/running
   const activeJob =
@@ -122,9 +272,10 @@ export default function App() {
     const currId = activeJob?.id || null;
     if (prevId && !currId && user) {
       void refreshBroll();
+      void refreshProjects();
     }
     prevActiveJobIdRef.current = currId;
-  }, [activeJob, user, refreshBroll]);
+  }, [activeJob, user, refreshBroll, refreshProjects]);
 
   useEffect(() => {
     if (!activeProjectId || !activeJob) return;
@@ -204,37 +355,200 @@ export default function App() {
     scheduleAutosave(activeProjectId, next.settings, next.plan);
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    await api.logout().catch(() => {});
     setAuthToken(null);
     setUser(null);
     setActiveProjectId(null);
+    setWorkspaceMode('simple');
     setDetail(null);
     setProjects([]);
+    setSimpleImmediateError(null);
+    syncUrlRoute(null, 'simple');
   };
+
+  const handleUploadAndAutoEdit = async (file: File) => {
+    if (uploadInFlightRef.current) return;
+    uploadInFlightRef.current = true;
+    setUploadError(null);
+    setSimpleImmediateError(null);
+
+    const projectName = deriveProjectNameFromFile(file.name);
+    setUploadingFile({ name: file.name, size: file.size, progress: 0, stage: 'Subiendo video' });
+
+    let createdProjectId: string | null = null;
+    try {
+      const created = await api.createProject(projectName, 'reel_vertical', preferredAi);
+      createdProjectId = created.project.id;
+
+      const uploadedDetail = await api.uploadClipWithProgress(createdProjectId, file, (pct) => {
+        setUploadingFile((prev) =>
+          prev
+            ? {
+                ...prev,
+                progress: pct,
+                stage: pct >= 100 ? 'Iniciando edición con IA' : 'Subiendo video',
+              }
+            : null
+        );
+      });
+
+      setDetail(uploadedDetail);
+      setSelectedClipId(uploadedDetail.clips[0]?.id || null);
+      setWorkspaceMode('simple');
+      setActiveProjectId(createdProjectId);
+
+      // Automatically trigger chained auto-edit with zero extra clicks
+      try {
+        await api.startAutoEdit(createdProjectId, {
+          provider: preferredAi.provider,
+          model: preferredAi.model,
+        });
+        await refreshActiveProject(createdProjectId);
+      } catch (autoErr) {
+        // Keep the uploaded clip & project open in SimpleJobView so user can retry without re-uploading
+        setSimpleImmediateError(
+          autoErr instanceof Error
+            ? autoErr.message
+            : 'No se pudo iniciar la edición automática. Puedes reintentar sin volver a subir el video.'
+        );
+      }
+
+      void refreshProjects();
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'No se pudo subir el video.');
+      if (createdProjectId) {
+        void refreshProjects();
+      }
+    } finally {
+      setUploadingFile(null);
+      uploadInFlightRef.current = false;
+    }
+  };
+
+  const handleRetrySimpleAutoEdit = async (forceReanalyze = false) => {
+    if (!detail || retryingAutoEdit) return;
+    setRetryingAutoEdit(true);
+    setSimpleImmediateError(null);
+    try {
+      const ai = detail.project.settings.aiAnalysis;
+      await api.startAutoEdit(detail.project.id, {
+        provider: ai.provider,
+        model: ai.model,
+        forceReanalyze,
+      });
+      await refreshActiveProject(detail.project.id);
+      void refreshProjects();
+    } catch (err) {
+      setSimpleImmediateError(
+        err instanceof Error ? err.message : 'No se pudo iniciar el reintento.'
+      );
+    } finally {
+      setRetryingAutoEdit(false);
+    }
+  };
+
+  if (checkingSession) {
+    return (
+      <div className="min-h-screen bg-[#0B0F19] text-[#F1F5F9] flex items-center justify-center">
+        <div className="flex items-center gap-2.5 text-sm text-slate-400">
+          <Loader2 className="w-4 h-4 animate-spin text-[#60A5FA]" />
+          <span>Cargando tu espacio de trabajo...</span>
+        </div>
+      </div>
+    );
+  }
 
   if (!user) {
     return <AuthView capabilities={capabilities} onAuthenticated={setUser} />;
   }
 
-  if (!activeProjectId || !detail) {
+  if (!activeProjectId) {
     return (
-      <ProjectList
+      <SimpleHomeView
         user={user}
         projects={projects}
         capabilities={capabilities}
+        preferredAi={preferredAi}
         loading={loadingProjects}
-        onCreateProject={async (name, preset) => {
-          const created = await api.createProject(name, preset);
+        uploadingFile={uploadingFile}
+        uploadError={uploadError}
+        onChangePreferredAi={handleChangePreferredAi}
+        onRefreshCapabilities={refreshCapabilities}
+        onUploadAndAutoEdit={handleUploadAndAutoEdit}
+        onOpenProjectSimple={(id) => {
+          setSimpleImmediateError(null);
+          setWorkspaceMode('simple');
+          setActiveProjectId(id);
+        }}
+        onOpenProjectAdvanced={(id) => {
+          setSimpleImmediateError(null);
+          setWorkspaceMode('advanced');
+          setActiveProjectId(id);
+        }}
+        onCreateBlankAdvanced={async () => {
+          const created = await api.createProject(
+            `Proyecto ${new Date().toLocaleDateString('es-ES')}`,
+            'tutorial_educativo',
+            preferredAi
+          );
           await refreshProjects();
           setDetail(created);
+          setWorkspaceMode('advanced');
           setActiveProjectId(created.project.id);
         }}
-        onOpenProject={(id) => setActiveProjectId(id)}
         onDeleteProject={async (id) => {
           await api.deleteProject(id);
           await refreshProjects();
         }}
         onLogout={handleLogout}
+      />
+    );
+  }
+
+  if (!detail || loadingDetail && detail.project.id !== activeProjectId) {
+    return (
+      <div className="min-h-screen bg-[#0B0F19] text-[#F1F5F9] flex items-center justify-center">
+        <div className="flex items-center gap-2.5 text-sm text-slate-400">
+          <Loader2 className="w-4 h-4 animate-spin text-[#60A5FA]" />
+          <span>Cargando proyecto...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (workspaceMode === 'simple') {
+    return (
+      <SimpleJobView
+        detail={detail}
+        capabilities={capabilities}
+        immediateError={simpleImmediateError}
+        retrying={retryingAutoEdit}
+        onBackHome={() => {
+          setSimpleImmediateError(null);
+          setActiveProjectId(null);
+          setDetail(null);
+          void refreshProjects();
+        }}
+        onOpenAdvancedEditor={() => {
+          setSimpleImmediateError(null);
+          setWorkspaceMode('advanced');
+        }}
+        onChangeAiConfig={async (nextAi) => {
+          handleChangePreferredAi(nextAi);
+          const updated = await api.updateProject(detail.project.id, {
+            settings: { ...detail.project.settings, aiAnalysis: nextAi },
+          });
+          setDetail(updated);
+          setSimpleImmediateError(null);
+        }}
+        onRefreshCapabilities={refreshCapabilities}
+        onRetryAutoEdit={handleRetrySimpleAutoEdit}
+        onCancelJob={async (jobId) => {
+          await api.cancelJob(jobId);
+          await refreshActiveProject(detail.project.id);
+          void refreshProjects();
+        }}
       />
     );
   }
@@ -246,7 +560,10 @@ export default function App() {
     null;
 
   const activeRenderJob =
-    activeJob && (activeJob.type === 'render_preview' || activeJob.type === 'render_export')
+    activeJob &&
+    (activeJob.type === 'render_preview' ||
+      activeJob.type === 'render_export' ||
+      activeJob.type === 'auto_edit')
       ? activeJob
       : null;
 
@@ -296,10 +613,11 @@ export default function App() {
             onClick={() => {
               setActiveProjectId(null);
               setDetail(null);
+              setWorkspaceMode('simple');
               void refreshProjects();
             }}
             className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors shrink-0"
-            title="Volver a mis proyectos"
+            title="Volver a Mis videos"
           >
             <ArrowLeft className="w-4 h-4" />
           </button>
@@ -310,6 +628,16 @@ export default function App() {
           <span className="text-sm font-medium text-slate-200 truncate max-w-[200px] sm:max-w-[300px]">
             {project.name}
           </span>
+          {hasFinalExport && (
+            <button
+              type="button"
+              onClick={() => setWorkspaceMode('simple')}
+              className="hidden md:inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#182032] hover:bg-[#232E47] border border-slate-700/80 text-[11px] font-medium text-slate-200 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <Play className="w-3 h-3 text-emerald-400" />
+              <span>Ver resultado</span>
+            </button>
+          )}
         </div>
 
         {/* Zone 2: Workflow steps (clean single-line) */}

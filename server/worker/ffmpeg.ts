@@ -2,7 +2,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { FONTS_DIR, LIMITS } from '../config.ts';
+import { findRemotionBrowserExecutable, FONTS_DIR, LIMITS } from '../config.ts';
 import type {
   AspectFormat,
   BrollAsset,
@@ -437,8 +437,9 @@ export async function renderEditPlan(input: RenderPlanInput): Promise<RenderPlan
     ? (plan.motionGraphics || []).filter((mg) => mg.enabled && mg.timelineEnd > mg.timelineStart + 0.05)
     : [];
   const hasVisibleSubtitles = settings.subtitles.enabled && plan.subtitles.some((c) => c.text.trim().length > 0);
-  const useRemotionForSubtitles = hasVisibleSubtitles && mgSettings.useRemotionSubtitles;
-  const needsRemotionOverlay = activeMotionGraphics.length > 0 || useRemotionForSubtitles;
+  const remotionBrowserReady = Boolean(findRemotionBrowserExecutable());
+  const useRemotionForSubtitles = hasVisibleSubtitles && mgSettings.useRemotionSubtitles && remotionBrowserReady;
+  const needsRemotionOverlay = remotionBrowserReady && (activeMotionGraphics.length > 0 || useRemotionForSubtitles);
 
   let remotionOverlayPath: string | null = null;
   let remotionRenderSeconds = 0;
@@ -565,27 +566,30 @@ export async function renderEditPlan(input: RenderPlanInput): Promise<RenderPlan
     );
   }
 
-  // 3. Apply editorial zooms safely without stretching (anchored smooth crop + scale)
+  // 3. Apply editorial zooms safely without stretching (per-frame scale + anchored static WxH crop)
+  // Note: FFmpeg's `crop` filter only evaluates w/h once at init time, NOT per-frame.
+  // Using `scale=...:eval=frame` followed by a fixed WxH `crop` with dynamic x/y guarantees
+  // genuine per-frame zoom-in/out on the exact editorial intervals.
   const activeZooms =
     settings.zooms.enabled && settings.zooms.mode !== 'desactivados'
       ? plan.zooms.filter((z) => z.enabled && z.scale > 1.02 && z.timelineEnd > z.timelineStart + 0.3)
       : [];
 
   if (activeZooms.length > 0) {
-    // Build piecewise smooth zoom factor expression Z(t) and anchor X/Y expressions
-    // Ease in/out over 0.28s for editorial smoothness
+    // Build piecewise smooth zoom factor expression Z(t) and anchor X/Y expressions.
+    // Without face-tracking coordinates, default to conservative upper-center framing (0.5, 0.35).
     let zoomExpr = '1';
-    let axExpr = '0.5';
-    let ayExpr = '0.5';
+    let axExpr = '0.500';
+    let ayExpr = '0.350';
 
     for (const z of activeZooms) {
       const s = z.timelineStart.toFixed(3);
       const e = z.timelineEnd.toFixed(3);
       const dur = Math.max(0.4, z.timelineEnd - z.timelineStart);
-      const ramp = Math.min(0.3, dur / 4).toFixed(3);
-      const delta = (Math.min(1.3, Math.max(1.03, z.scale)) - 1).toFixed(3);
-      const ax = Math.min(0.85, Math.max(0.15, z.anchorX)).toFixed(3);
-      const ay = Math.min(0.85, Math.max(0.15, z.anchorY)).toFixed(3);
+      const ramp = Math.min(0.32, dur / 4).toFixed(3);
+      const delta = (Math.min(1.25, Math.max(1.03, z.scale)) - 1).toFixed(3);
+      const ax = Math.min(0.8, Math.max(0.2, z.anchorX ?? 0.5)).toFixed(3);
+      const ay = Math.min(0.75, Math.max(0.2, z.anchorY ?? 0.35)).toFixed(3);
 
       const easeIn = `min(1,(t-${s})/${ramp})`;
       const easeOut = `min(1,(${e}-t)/${ramp})`;
@@ -595,10 +599,9 @@ export async function renderEditPlan(input: RenderPlanInput): Promise<RenderPlan
       ayExpr = `if(between(t,${s},${e}),${ay},${ayExpr})`;
     }
 
-    // Scale up slightly once to keep crop expression exact & smooth, then crop dynamically and scale back to WxH
     const nextVideo = 'vzoomed';
     filterLines.push(
-      `[${currentVideo}]crop=w='trunc(iw/(${zoomExpr})/2)*2':h='trunc(ih/(${zoomExpr})/2)*2':x='max(0,min(iw-ow,(iw-ow)*(${axExpr})))':y='max(0,min(ih-oh,(ih-oh)*(${ayExpr})))',scale=${width}:${height}:flags=lanczos[${nextVideo}]`
+      `[${currentVideo}]scale=w='max(${width},trunc(${width}*(${zoomExpr})/2)*2)':h='max(${height},trunc(${height}*(${zoomExpr})/2)*2)':eval=frame:flags=bicubic,crop=w=${width}:h=${height}:x='max(0,min(iw-${width},(iw-${width})*(${axExpr})))':y='max(0,min(ih-${height},(ih-${height})*(${ayExpr})))',setsar=1[${nextVideo}]`
     );
     currentVideo = nextVideo;
   }
@@ -618,13 +621,11 @@ export async function renderEditPlan(input: RenderPlanInput): Promise<RenderPlan
     if (placement.fitMode === 'contain') {
       scalePart = `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=#0B0F19,setsar=1`;
     } else if (isImageBroll) {
-      // Smooth Ken Burns slow zoom (1.00x -> 1.09x) so image B-roll feels alive and cinematic
-      const kbW = makeEven(Math.round(width * 1.12));
-      const kbH = makeEven(Math.round(height * 1.12));
+      // Smooth Ken Burns per-frame slow zoom (1.00x -> 1.09x) using scale(eval=frame) + static WxH crop
       const tStart = placement.timelineStart.toFixed(3);
       const durSafe = Math.max(0.5, bDur).toFixed(3);
-      const zoomExpr = `1+0.09*min(1,max(0,(t-${tStart})/${durSafe}))`;
-      scalePart = `scale=${kbW}:${kbH}:force_original_aspect_ratio=increase,crop=${kbW}:${kbH},crop=w='trunc(iw/(${zoomExpr})/2)*2':h='trunc(ih/(${zoomExpr})/2)*2':x='(iw-ow)/2':y='(ih-oh)/2',scale=${width}:${height}:flags=lanczos,setsar=1`;
+      const kbZoomExpr = `1+0.09*min(1,max(0,(t-${tStart})/${durSafe}))`;
+      scalePart = `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},scale=w='max(${width},trunc(${width}*(${kbZoomExpr})/2)*2)':h='max(${height},trunc(${height}*(${kbZoomExpr})/2)*2)':eval=frame:flags=bicubic,crop=w=${width}:h=${height}:x='(iw-${width})/2':y='(ih-${height})/2',setsar=1`;
     } else {
       scalePart = `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1`;
     }
@@ -779,7 +780,7 @@ export async function renderEditPlan(input: RenderPlanInput): Promise<RenderPlan
     includesTitles: hasVisibleTitles,
     includesZooms: activeZooms.length > 0,
     includesBroll: brollOverlayCount > 0,
-    includesMotionGraphics: activeMotionGraphics.length > 0,
+    includesMotionGraphics: activeMotionGraphics.length > 0 && Boolean(remotionOverlayPath),
     renderedWithRemotion: Boolean(remotionOverlayPath),
   });
 
